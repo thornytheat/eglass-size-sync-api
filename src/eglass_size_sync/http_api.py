@@ -18,6 +18,7 @@ ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/fibermat/batches/align", "summary": "提交短切毡施胶批次并完成分片聚合与检查点落盘"},
     {"method": "GET", "path": "/fibermat/checkpoints", "summary": "查询全部检查点或按 checkpoint_id 查询单检查点快照"},
     {"method": "POST", "path": "/fibermat/shards/retract", "summary": "撤回迟到或异常短切机头分片并重算回滚快照"},
+    {"method": "POST", "path": "/fibermat/shards/isolate", "summary": "持久化隔离故障过半的短切机头，对账与系数永久停用其卷"},
     {"method": "POST", "path": "/fibermat/rules", "summary": "注册或乐观锁更新施胶工艺特征缩放与岭回归规则版本"},
 )
 
@@ -95,6 +96,8 @@ class EglassRequestHandler(BaseHTTPRequestHandler):
                 self._handle_align(body)
             elif path == "/fibermat/shards/retract":
                 self._handle_retract(body)
+            elif path == "/fibermat/shards/isolate":
+                self._handle_isolate(body)
             elif path == "/fibermat/rules":
                 self._handle_upsert_rule(body)
             else:
@@ -126,6 +129,17 @@ class EglassRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("checkpoint_id and shard_id are required")
         exp_rev = int(body["expected_revision"]) if body.get("expected_revision") is not None else None
         res = self.server.pipeline.retract_shard(ckpt_id, shard_id, exp_rev, str(body.get("reason", "late_chopper_retraction")))
+        self._send_json(HTTPStatus.OK, res.to_dict())
+
+    def _handle_isolate(self, body: dict[str, Any]) -> None:
+        ckpt_id = str(body.get("checkpoint_id", "")).strip()
+        shard_id = str(body.get("shard_id", "")).strip()
+        if not ckpt_id or not shard_id:
+            raise ValueError("checkpoint_id and shard_id are required")
+        exp_rev = int(body["expected_revision"]) if body.get("expected_revision") is not None else None
+        res = self.server.pipeline.isolate_shard(
+            ckpt_id, shard_id, exp_rev, str(body.get("reason", "chopper_head_fault_majority"))
+        )
         self._send_json(HTTPStatus.OK, res.to_dict())
 
     def _handle_upsert_rule(self, body: dict[str, Any]) -> None:

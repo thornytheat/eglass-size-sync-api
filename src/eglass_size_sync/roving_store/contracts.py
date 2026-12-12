@@ -16,6 +16,10 @@ class IdempotencyConflictError(ValueError):
     """同批次号重复提交但载荷摘要不一致引发的幂等冲突异常。"""
 
 
+ACTIVE_LEDGER_STATUSES: frozenset[str] = frozenset({"active"})
+EXCLUDED_LEDGER_STATUSES: frozenset[str] = frozenset({"retracted", "isolated"})
+
+
 @dataclass(frozen=True)
 class RuleRecord:
     """持久化后的施胶规则版本记录。"""
@@ -99,4 +103,26 @@ class RetractionResult:
             "checkpoint_id": self.checkpoint_id, "retracted_shard_id": self.retracted_shard_id,
             "retracted_entries": self.retracted_entries, "previous_revision": self.previous_revision,
             "new_revision": self.new_revision, "reason": self.reason, "snapshot": self.snapshot.to_summary_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class IsolationResult:
+    """机头故障过半后的整机头隔离结果：对账与系数均停用该机头的全部卷。"""
+
+    checkpoint_id: str
+    isolated_shard_id: str
+    isolated_entries: int
+    previous_revision: int
+    new_revision: int
+    reason: str
+    durable: bool
+    snapshot: CheckpointSnapshot
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checkpoint_id": self.checkpoint_id, "isolated_shard_id": self.isolated_shard_id,
+            "isolated_entries": self.isolated_entries, "previous_revision": self.previous_revision,
+            "new_revision": self.new_revision, "reason": self.reason, "durable": self.durable,
+            "snapshot": self.snapshot.to_summary_dict(),
         }

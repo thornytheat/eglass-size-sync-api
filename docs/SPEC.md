@@ -17,6 +17,9 @@
 
 定义烘干段有效时间窗、各传感器物理上下界、喷嘴堵头与热电偶温漂阈值以及高克重船用毡（`marine_heavy_mat`）长尾保留参数。
 
+- `multi_missing_channel_limit`（默认 `1`）：单卷允许的最大缺测特征通道数；缺测通道数超过该上限的卷证据未齐，由系统裁定为 `isolated_insufficient_evidence`，权重清零且不得进入校准。单路缺测（通道数不超过上限）的卷仍可入账。
+- 船用重毡包络内的样本豁免喷嘴堵头与热电偶温漂阈值裁决：高雾化压力/高烘温属于其正常工艺包络，不得误判为堵头；普通毡越过同一阈值仍按 `nozzle_clog_spike` / `oven_thermocouple_drift` 降权。
+
 ## 2. 核心采样输入契约（`RawMatSample`）
 
 | 字段 | 类型 | 说明 |
@@ -98,6 +101,22 @@
 响应：`200 OK` 返回撤回条目数、前后修订号及重算回滚后的检查点快照。
 错误码：`404` 检查点或活跃分片不存在；`409` 乐观锁修订号冲突。
 
+### 3.5.1 `POST /fibermat/shards/isolate`
+
+迟到故障记录补报后，当某短切机头在检查点内的故障（降权/隔离/证据未齐）占比过半时，将该机头持久化隔离：
+
+```json
+{
+  "checkpoint_id": "CKPT-LINE-A",
+  "shard_id": "SH-CH-B2",
+  "expected_revision": 2,
+  "reason": "chopper_head_fault_majority"
+}
+```
+
+响应：`200 OK` 返回隔离条目数、前后修订号、`durable` 标记与重算后的检查点快照。隔离后该机头的卷同时退出残差对账与岭回归系数；换版中断恢复（含进程重开）后再次上报仍被拒绝入账，且空提交不递增修订号。批次对齐接口在裁决阶段发现故障过半分片时也会自动执行同等隔离，并在响应中返回 `auto_isolated_shards` 与 `durable_excluded_shards`。
+错误码：`404` 检查点不存在或该机头无台账条目；`409` 乐观锁修订号冲突。
+
 ### 3.6 `POST /fibermat/rules`
 
 请求体包含 `rule_version`、`spec`（或平铺规则字段）及可选 `expected_revision`。返回 `200 OK` 与持久化 `revision`；乐观锁冲突返回 `409`。
@@ -115,7 +134,7 @@
 
 - `sizing_rules`: 施胶规则版本表（`rule_version` 主键、`revision` 乐观锁版本、`spec_json`）。
 - `batch_receipts`: 批次幂等回执表（`batch_id` 主键、`payload_digest` 规范摘要）。
-- `shard_ledger`: 分片充分统计量台账（`(checkpoint_id, shard_id, batch_id)` 复合主键、`status` 为 `active`/`retracted`、`stats_json`）。
+- `shard_ledger`: 分片充分统计量台账（`(checkpoint_id, shard_id, batch_id)` 复合主键、`status` 为 `active`/`retracted`/`isolated`、`stats_json`）。`isolated` 为持久化终态：故障过半机头的全部分片（含必要时写入的隔离墓碑）在检查点重算与后续批次提交中一律排除，进程重启后仍然生效。
 - `checkpoints`: 检查点快照表（`checkpoint_id` 主键、`revision`、`canonical_xor_hex`、`merged_stats_json`、`coefficients_json`、`accum_state_json`）。
 
 ## 6. 二期兼容扩展约定

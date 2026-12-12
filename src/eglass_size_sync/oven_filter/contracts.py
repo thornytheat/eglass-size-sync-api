@@ -23,6 +23,7 @@ class DryerBoundsPolicy:
     marine_max_belt_speed_mpm: float = 18.0
     marine_max_binder_wt_pct: float = 10.8
     marine_min_weight_preserve: float = 0.92
+    multi_missing_channel_limit: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +44,7 @@ class DryerBoundsPolicy:
                 "max_binder_wt_pct": self.marine_max_binder_wt_pct,
                 "min_weight_preserve": self.marine_min_weight_preserve,
             },
+            "multi_missing_channel_limit": self.multi_missing_channel_limit,
         }
 
     @classmethod
@@ -70,6 +72,7 @@ class DryerBoundsPolicy:
             marine_max_belt_speed_mpm=float(marine.get("max_belt_speed_mpm", 18.0)),
             marine_max_binder_wt_pct=float(marine.get("max_binder_wt_pct", 10.8)),
             marine_min_weight_preserve=float(marine.get("min_weight_preserve", 0.92)),
+            multi_missing_channel_limit=int(payload.get("multi_missing_channel_limit", 1)),
         )
 
 
@@ -98,3 +101,5 @@ class OvenFilterReport:
     isolated_count: int
     masked_count: int
     flagged_shards: tuple[str, ...]
+    insufficient_evidence_count: int = 0
+    auto_isolated_shards: tuple[str, ...] = ()

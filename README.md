@@ -36,7 +36,7 @@ PYTHONPATH=src python3 -m eglass_size_sync serve --host 127.0.0.1 --port 8080 --
 | --- | --- |
 | `mat_sampling` | 多烘箱采样批次接入、烘干段有效时间窗裁剪、空网带/填充槽位掩码与规范键微批切分 |
 | `binder_norm` | 版本化偶联剂固含/网带线速/雾化压力/烘道风温特征缩放、缺失哨兵隔离、极端尺度（`1e120`/`1e-120`）二进制指数平移变换与零方差保护 |
-| `oven_filter` | 喷嘴堵头压力跳变与烘道热电偶温漂异常降权、物理上下界裁决、高克重船用毡（`>=600 gsm`）长尾工况保留 |
+| `oven_filter` | 喷嘴堵头压力跳变与烘道热电偶温漂异常降权、物理上下界裁决、高克重船用毡（`>=600 gsm`）堵头豁免长尾保留、多路缺测证据未齐裁定与故障过半机头隔离标记 |
 | `chopper_sum` | 多短切机头分片确定性归约，基于规范键排序、定点缩放整数（`10^15`）累加与锚点平移二阶矩归约，抵御 `1e9 + delta` 大偏移抵消 |
 | `coat_accum` | 版本锁定的加权岭回归微批梯度累积、工艺换版彻底清空旧态、逻辑步内统一梯度裁剪步进与闭式正规方程求解 |
 | `roving_store` | SQLite WAL 持久化检查点、施胶规则版本表、批次幂等去重回执、乐观锁版本号冲突检测与迟到机头分片撤回重算回滚 |
@@ -51,6 +51,7 @@ PYTHONPATH=src python3 -m eglass_size_sync serve --host 127.0.0.1 --port 8080 --
 | `POST /fibermat/batches/align` | 提交短切毡采样批次，执行掩码、缩放、过滤、定点归约与检查点落盘 |
 | `GET /fibermat/checkpoints` | 查询全部检查点摘要，或通过 `?checkpoint_id=<id>` 获取分片台账详情 |
 | `POST /fibermat/shards/retract` | 撤回迟到或异常短切机头分片，基于活跃台账重算检查点快照 |
+| `POST /fibermat/shards/isolate` | 持久化隔离故障过半机头，对账与系数永久停用其卷（换版/重启后仍生效） |
 | `POST /fibermat/rules` | 注册或按乐观锁修订号更新施胶工艺规则版本 |
 
 更多契约与设计说明请查阅 [docs/SPEC.md](docs/SPEC.md) 与 [docs/DESIGN.md](docs/DESIGN.md)。

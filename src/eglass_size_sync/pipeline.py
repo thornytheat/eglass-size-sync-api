@@ -19,7 +19,7 @@ from eglass_size_sync.oven_filter.contracts import OvenFilterReport
 from eglass_size_sync.oven_filter.service import OvenFilterService
 from eglass_size_sync.roving_store.contracts import (
     BatchReceipt, CheckpointSnapshot, IdempotencyConflictError,
-    OptimisticLockError, RetractionResult, RuleRecord,
+    IsolationResult, OptimisticLockError, RetractionResult, RuleRecord,
 )
 from eglass_size_sync.roving_store.service import RovingStoreService
 
@@ -33,7 +33,7 @@ def _default_config_dir() -> Path:
     return here.parents[2] / "config"
 
 
-@dataclass(frozen=True)
+@dataclass
 class AlignmentBatchResponse:
     """单次短切毡批次对齐与检查点持久化汇总结果。"""
 
@@ -43,6 +43,8 @@ class AlignmentBatchResponse:
     normalization: NormalizationReport
     filtering: OvenFilterReport
     reconciliation: ResidualReconciliation
+    auto_isolated_shards: tuple[str, ...] = ()
+    durable_excluded_shards: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,8 +75,12 @@ class AlignmentBatchResponse:
                 "marine_preserved_count": self.filtering.marine_preserved_count,
                 "downweighted_count": self.filtering.downweighted_count,
                 "isolated_count": self.filtering.isolated_count,
+                "insufficient_evidence_count": self.filtering.insufficient_evidence_count,
                 "flagged_shards": list(self.filtering.flagged_shards),
+                "auto_isolated_shards": list(self.filtering.auto_isolated_shards),
             },
+            "auto_isolated_shards": list(self.auto_isolated_shards),
+            "durable_excluded_shards": list(self.durable_excluded_shards),
             "reconciliation": self.reconciliation.to_dict(),
         }
 
@@ -137,11 +143,65 @@ class EglassSizeSyncPipeline:
         by_shard: dict[str, list] = {}
         for item in filtered:
             by_shard.setdefault(item.vector.shard_id, []).append(item)
-        shard_stats = [self.chopper_sum.aggregate_filtered(by_shard[k], rule.rule_version, k) for k in sorted(by_shard)]
+
+        # 已确认隔离的机头（故障过半，持久化状态）：其卷不参与对账与系数，且换版中断恢复后仍不入账
+        durable_isolated = set(self.store.list_isolated_shards(checkpoint_id))
+        admitted_shards = sorted(k for k in by_shard if k not in durable_isolated)
+        shard_stats = [self.chopper_sum.aggregate_filtered(by_shard[k], rule.rule_version, k) for k in admitted_shards]
+
+        # 幂等重放走缓存快照，不重复触发隔离裁定或修订号递增
+        prior_receipt = self.store.get_batch_receipt(batch_id)
+        if prior_receipt is not None:
+            if str(prior_receipt["payload_digest"]) != payload_digest:
+                raise IdempotencyConflictError(
+                    f"Batch {batch_id} digest conflict: {prior_receipt['payload_digest']} != {payload_digest}"
+                )
+            cached = self.store.get_checkpoint(str(prior_receipt["checkpoint_id"]))
+            assert cached is not None
+            receipt = BatchReceipt(
+                batch_id, payload_digest, cached.checkpoint_id, rule.rule_version, True, str(prior_receipt["created_at"])
+            )
+            recon = self.audit.reconcile_residuals(
+                [item for item in filtered if item.vector.shard_id not in durable_isolated],
+                rule, cached.coefficients,
+            )
+            resp = AlignmentBatchResponse(cached, receipt, s_sum, norm_report, filter_report, recon)
+            resp.durable_excluded_shards = tuple(sorted(durable_isolated))
+            return resp
 
         snapshot, receipt = self.store.commit_batch_checkpoint(checkpoint_id, batch_id, payload_digest, rule, shard_stats, expected_revision)
-        recon = self.audit.reconcile_residuals(filtered, rule, snapshot.coefficients)
-        return AlignmentBatchResponse(snapshot, receipt, s_sum, norm_report, filter_report, recon)
+
+        # 系统裁定：本批故障占比过半的机头立即持久化隔离，重算检查点使对账与系数停用其卷
+        auto_isolations: list[IsolationResult] = []
+        for sid in filter_report.auto_isolated_shards:
+            if sid in durable_isolated:
+                continue
+            result = self.store.mark_shard_isolated_if_absent(checkpoint_id, sid, rule)
+            if result is not None:
+                auto_isolations.append(result)
+        if auto_isolations:
+            snapshot = auto_isolations[-1].snapshot
+
+        excluded = durable_isolated | {iso.isolated_shard_id for iso in auto_isolations}
+        recon = self.audit.reconcile_residuals(
+            [item for item in filtered if item.vector.shard_id not in excluded],
+            rule, snapshot.coefficients,
+        )
+        resp = AlignmentBatchResponse(snapshot, receipt, s_sum, norm_report, filter_report, recon)
+        resp.auto_isolated_shards = tuple(iso.isolated_shard_id for iso in auto_isolations)
+        resp.durable_excluded_shards = tuple(sorted(durable_isolated))
+        return resp
+
+    def isolate_shard(
+        self, checkpoint_id: str, shard_id: str, expected_revision: int | None = None,
+        reason: str = "chopper_head_fault_majority",
+    ) -> IsolationResult:
+        ckpt = self.store.get_checkpoint(checkpoint_id)
+        if ckpt is None:
+            raise KeyError(f"Checkpoint not found: {checkpoint_id}")
+        return self.store.isolate_shard(
+            checkpoint_id, shard_id, self.norm.get_rule(ckpt.rule_version), expected_revision, reason
+        )
 
     def retract_shard(
         self, checkpoint_id: str, shard_id: str, expected_revision: int | None = None, reason: str = "late_chopper_retraction"
@@ -203,7 +263,58 @@ class EglassSizeSyncPipeline:
         rem_eq = self.audit.verify_five_state_equivalence([s for s in base if s.shard_id != "SH-CH-A2"], slice_size=7)
         rollback_ok = ret.snapshot.canonical_xor_hex == rem_eq.outcomes[0].canonical_xor_hex and abs(ret.snapshot.coefficients.bias - rem_eq.outcomes[0].closed_bias) <= 1e-12
 
-        checks = [eq_base.passed, eq_pad.passed, pad_ok, offset_var_err <= 1e-18, dup.receipt.was_duplicate, conflict_ok, lock_ok, ver_ok, rollback_ok]
+        # 船用重毡误判堵头保护：越过堵头压力阈值的船用毡仍按长尾工况保留
+        marine_probe = RawMatSample(
+            roll_id="RL-MAR-PROBE", chopper_head="CH-M1", oven_zone="OV-Z1", slot_seq=1, sample_ts_s=120.0,
+            silane_solids_pct=10.5, belt_speed_mpm=9.6, atomizer_kpa=545.0, oven_air_c=193.0,
+            binder_wt_pct=9.4, basis_gsm=720.0, belt_occupied=True, is_pad=False, sample_weight=1.0,
+            grade_code="high_gsm_marine", shard_id="SH-MARINE",
+        )
+        m_masked, _ = self.sampling.ingest_and_mask([marine_probe])
+        m_vecs, _ = self.norm.transform_records(m_masked, self.norm.default_version)
+        m_res = self.oven_filter.evaluate_vector(m_vecs[0])
+        marine_ok = m_res.status == "marine_longtail_preserved" and "nozzle_clog_spike" not in m_res.anomaly_flags
+
+        # 多路缺测证据未齐的卷被系统裁定隔离，单路缺测仍可入账
+        mm_probe = RawMatSample(
+            roll_id="RL-MM", chopper_head="CH-M2", oven_zone="OV-Z1", slot_seq=1, sample_ts_s=121.0,
+            silane_solids_pct=-999.0, belt_speed_mpm=-999.0, atomizer_kpa=267.0, oven_air_c=188.0,
+            binder_wt_pct=4.3, basis_gsm=300.0, belt_occupied=True, is_pad=False, sample_weight=1.0,
+            grade_code="standard_csm", shard_id="SH-EVINC",
+        )
+        sm_probe = RawMatSample(
+            roll_id="RL-SM", chopper_head="CH-M2", oven_zone="OV-Z1", slot_seq=2, sample_ts_s=122.0,
+            silane_solids_pct=-999.0, belt_speed_mpm=24.0, atomizer_kpa=267.0, oven_air_c=188.0,
+            binder_wt_pct=4.3, basis_gsm=300.0, belt_occupied=True, is_pad=False, sample_weight=1.0,
+            grade_code="standard_csm", shard_id="SH-EVINC",
+        )
+        e_masked, _ = self.sampling.ingest_and_mask([mm_probe, sm_probe])
+        e_vecs, _ = self.norm.transform_records(e_masked, self.norm.default_version)
+        e_flt, e_rep = self.oven_filter.filter_batch(e_vecs)
+        evidence_ok = (not e_flt[0].is_included) and e_flt[1].is_included and e_rep.insufficient_evidence_count == 1
+
+        # 故障过半机头持久化隔离：隔离后再次上报不入账，修订号不递增
+        faulty = [
+            RawMatSample(
+                roll_id=f"RL-ISO-{i}", chopper_head="CH-Z9", oven_zone="OV-Z1", slot_seq=i + 1, sample_ts_s=130.0 + i,
+                silane_solids_pct=6.4, belt_speed_mpm=24.0, atomizer_kpa=540.0 + i, oven_air_c=188.0,
+                binder_wt_pct=4.3, basis_gsm=300.0, belt_occupied=True, is_pad=False, sample_weight=1.0,
+                grade_code="standard_csm", shard_id="SH-ISO-9",
+            )
+            for i in range(4)
+        ]
+        iso_resp = self.align_batch("CKPT-ISO-FAULT", "B-ISO-1", faulty, self.norm.default_version)
+        iso_rev = iso_resp.snapshot.revision
+        isolation_ok = "SH-ISO-9" in iso_resp.to_dict()["auto_isolated_shards"]
+        resend = self.align_batch("CKPT-ISO-FAULT", "B-ISO-2", faulty, self.norm.default_version)
+        durable_ok = (
+            "SH-ISO-9" in resend.to_dict()["durable_excluded_shards"]
+            and resend.snapshot.revision == iso_rev
+            and resend.snapshot.valid_samples == 0
+        )
+
+        checks = [eq_base.passed, eq_pad.passed, pad_ok, offset_var_err <= 1e-18, dup.receipt.was_duplicate,
+                  conflict_ok, lock_ok, ver_ok, rollback_ok, marine_ok, evidence_ok, isolation_ok, durable_ok]
         return {
             "five_state_passed": eq_base.passed and eq_pad.passed,
             "padding_mask_invariant": pad_ok,
@@ -213,5 +324,9 @@ class EglassSizeSyncPipeline:
             "optimistic_lock_blocked": lock_ok,
             "version_lock_blocked": ver_ok,
             "late_shard_rollback_exact": rollback_ok,
+            "marine_mat_not_misclassified_as_clog": marine_ok,
+            "multi_missing_evidence_excluded": evidence_ok,
+            "fault_majority_head_auto_isolated": isolation_ok,
+            "isolated_head_durably_excluded": durable_ok,
             "all_passed": all(checks),
         }

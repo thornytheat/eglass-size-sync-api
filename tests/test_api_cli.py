@@ -145,6 +145,55 @@ class TestApiAndCli(unittest.TestCase):
         )
         self.assertEqual(code_lock, 409)
 
+    def test_http_isolate_endpoint_persistently_excludes_head(self) -> None:
+        samples = AdhesionAuditService.generate_synthetic_rolls(rolls=8, slots_per_roll=4, seed=33)
+        code, aligned = self._http_json(
+            "POST",
+            "/fibermat/batches/align",
+            {
+                "checkpoint_id": "CKPT-ISO-HTTP",
+                "batch_id": "BATCH-ISO-01",
+                "rule_version": "sizing-v2.4",
+                "samples": [s.to_dict() for s in samples],
+            },
+        )
+        self.assertEqual(code, 200)
+        rev = aligned["checkpoint"]["revision"]
+        code_iso, iso = self._http_json(
+            "POST",
+            "/fibermat/shards/isolate",
+            {
+                "checkpoint_id": "CKPT-ISO-HTTP",
+                "shard_id": "SH-CH-A1",
+                "expected_revision": rev,
+                "reason": "late_fault_record",
+            },
+        )
+        self.assertEqual(code_iso, 200)
+        self.assertTrue(iso["durable"])
+        self.assertEqual(iso["isolated_shard_id"], "SH-CH-A1")
+        self.assertLess(iso["snapshot"]["valid_samples"], aligned["checkpoint"]["valid_samples"])
+
+        code_r, routes = self._http_json("GET", "/routes")
+        self.assertEqual(code_r, 200)
+        self.assertIn("/fibermat/shards/isolate", {item["path"] for item in routes["routes"]})
+
+        # 隔离后该机头数据再次上报仍被拒入账
+        a1_samples = [s.to_dict() for s in samples if s.shard_id == "SH-CH-A1"]
+        code_2, aligned2 = self._http_json(
+            "POST",
+            "/fibermat/batches/align",
+            {
+                "checkpoint_id": "CKPT-ISO-HTTP",
+                "batch_id": "BATCH-ISO-02",
+                "rule_version": "sizing-v2.4",
+                "samples": a1_samples,
+            },
+        )
+        self.assertEqual(code_2, 200)
+        self.assertIn("SH-CH-A1", aligned2["durable_excluded_shards"])
+        self.assertEqual(aligned2["checkpoint"]["valid_samples"], iso["snapshot"]["valid_samples"])
+
     def test_http_rules_registration_and_optimistic_update(self) -> None:
         rule_body = {
             "rule_version": "sizing-v4.1",

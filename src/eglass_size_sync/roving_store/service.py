@@ -13,15 +13,15 @@ from eglass_size_sync.coat_accum.contracts import AlignmentCoefficients, CoatAcc
 from eglass_size_sync.coat_accum.service import CoatAccumService
 
 from .contracts import (
+    ACTIVE_LEDGER_STATUSES, EXCLUDED_LEDGER_STATUSES,
     BatchReceipt, CheckpointSnapshot, IdempotencyConflictError,
-    OptimisticLockError, RetractionResult, RuleRecord, ShardLedgerEntry,
+    IsolationResult, OptimisticLockError, RetractionResult, RuleRecord, ShardLedgerEntry,
 )
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sizing_rules (rule_version TEXT PRIMARY KEY, revision INTEGER NOT NULL, spec_json TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS batch_receipts (batch_id TEXT PRIMARY KEY, payload_digest TEXT NOT NULL, checkpoint_id TEXT NOT NULL, rule_version TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS shard_ledger (checkpoint_id TEXT NOT NULL, shard_id TEXT NOT NULL, batch_id TEXT NOT NULL, rule_version TEXT NOT NULL, status TEXT NOT NULL, stats_json TEXT NOT NULL, created_at TEXT NOT NULL, retracted_at TEXT, PRIMARY KEY (checkpoint_id, shard_id, batch_id));
-CREATE TABLE IF NOT EXISTS checkpoints (checkpoint_id TEXT PRIMARY KEY, rule_version TEXT NOT NULL, revision INTEGER NOT NULL, active_shards INTEGER NOT NULL, retracted_shards INTEGER NOT NULL, valid_samples INTEGER NOT NULL, canonical_xor_hex TEXT NOT NULL, merged_stats_json TEXT NOT NULL, coefficients_json TEXT NOT NULL, accum_state_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS shard_ledger (checkpoint_id TEXT NOT NULL, shard_id TEXT NOT NULL, batch_id TEXT NOT NULL, rule_version TEXT NOT NULL, status TEXT NOT NULL, stats_json TEXT NOT NULL, created_at TEXT NOT NULL, retracted_at TEXT, PRIMARY KEY (checkpoint_id, shard_id, batch_id));CREATE TABLE IF NOT EXISTS checkpoints (checkpoint_id TEXT PRIMARY KEY, rule_version TEXT NOT NULL, revision INTEGER NOT NULL, active_shards INTEGER NOT NULL, retracted_shards INTEGER NOT NULL, valid_samples INTEGER NOT NULL, canonical_xor_hex TEXT NOT NULL, merged_stats_json TEXT NOT NULL, coefficients_json TEXT NOT NULL, accum_state_json TEXT NOT NULL, updated_at TEXT NOT NULL);
 """
 
 
@@ -75,6 +75,12 @@ class RovingStoreService:
             self._conn.execute("ROLLBACK")
             raise
 
+    def get_batch_receipt(self, batch_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT batch_id, payload_digest, checkpoint_id, rule_version, created_at FROM batch_receipts WHERE batch_id = ?",
+            (batch_id,),
+        ).fetchone()
+
     def get_rule(self, rule_version: str) -> RuleRecord | None:
         r = self._conn.execute("SELECT rule_version,revision,spec_json,updated_at FROM sizing_rules WHERE rule_version=?", (rule_version,)).fetchone()
         return RuleRecord(str(r["rule_version"]), int(r["revision"]), NormRuleSpec.from_dict(str(r["rule_version"]), json.loads(r["spec_json"])), str(r["updated_at"])) if r else None
@@ -97,7 +103,7 @@ class RovingStoreService:
             "SELECT status, stats_json FROM shard_ledger WHERE checkpoint_id = ? ORDER BY shard_id, batch_id",
             (checkpoint_id,),
         ).fetchall()
-        active_stats = [ShardSufficientStats.from_dict(json.loads(r["stats_json"])) for r in rows if r["status"] == "active"]
+        active_stats = [ShardSufficientStats.from_dict(json.loads(r["stats_json"])) for r in rows if r["status"] in ACTIVE_LEDGER_STATUSES]
         retracted_count = len(rows) - len(active_stats)
         if active_stats:
             merged = self._chopper_sum.merge_shards(active_stats, merged_shard_id=f"CKPT-{checkpoint_id}")
@@ -138,9 +144,31 @@ class RovingStoreService:
             if ckpt is not None and str(ckpt["rule_version"]) != rule.rule_version:
                 raise ValueError(f"Checkpoint {checkpoint_id} locked to {ckpt['rule_version']}, got {rule.rule_version}")
 
+            admitted: list = []
             for sh in shard_stats_list:
                 if sh.rule_version != rule.rule_version:
                     raise ValueError(f"Shard {sh.shard_id} rule {sh.rule_version} != {rule.rule_version}")
+                if self._is_shard_isolated_in_tx(checkpoint_id, sh.shard_id):
+                    # 已确认隔离的机头即使在中断恢复后再次上报，也一律不入账
+                    continue
+                admitted.append(sh)
+
+            if not admitted:
+                # 整机头均已持久化隔离：空提交不改变台账与修订号，直接返回当前快照
+                if ckpt is None:
+                    snapshot = self._recompute_checkpoint_in_tx(checkpoint_id, rule, 0, now)
+                else:
+                    snapshot = self._row_to_snapshot(
+                        self._conn.execute("SELECT * FROM checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)).fetchone()
+                    )
+                self._conn.execute(
+                    "INSERT INTO batch_receipts (batch_id, payload_digest, checkpoint_id, rule_version, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (batch_id, payload_digest, checkpoint_id, rule.rule_version, now),
+                )
+                self._conn.execute("COMMIT")
+                return snapshot, BatchReceipt(batch_id, payload_digest, checkpoint_id, rule.rule_version, False, now)
+
+            for sh in admitted:
                 self._conn.execute(
                     "INSERT INTO shard_ledger (checkpoint_id, shard_id, batch_id, rule_version, status, stats_json, created_at) VALUES (?, ?, ?, ?, 'active', ?, ?)",
                     (checkpoint_id, sh.shard_id, batch_id, rule.rule_version, json.dumps(sh.to_dict(), sort_keys=True), now),
@@ -181,6 +209,88 @@ class RovingStoreService:
             snapshot = self._recompute_checkpoint_in_tx(checkpoint_id, rule, cur_rev + 1, now)
             self._conn.execute("COMMIT")
             return RetractionResult(checkpoint_id, shard_id, cur.rowcount, cur_rev, snapshot.revision, reason, snapshot)
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def _is_shard_isolated_in_tx(self, checkpoint_id: str, shard_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM shard_ledger WHERE checkpoint_id=? AND shard_id=? AND status='isolated' LIMIT 1",
+            (checkpoint_id, shard_id),
+        ).fetchone()
+        return row is not None
+
+    def list_isolated_shards(self, checkpoint_id: str) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT DISTINCT shard_id FROM shard_ledger WHERE checkpoint_id=? AND status='isolated' ORDER BY shard_id",
+            (checkpoint_id,),
+        ).fetchall()
+        return [str(r["shard_id"]) for r in rows]
+
+    def isolate_shard(
+        self, checkpoint_id: str, shard_id: str, rule: NormRuleSpec,
+        expected_revision: int | None = None, reason: str = "chopper_head_fault_majority",
+    ) -> IsolationResult:
+        """故障过半机头的持久化隔离：该检查点下该机头的全部分片（含后续批次）永久不入账。
+
+        与临时撤回不同，隔离状态具有持久性——换版中断恢复后再次上报仍被拒绝入账。
+        """
+        now = _utc_now()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            ckpt = self._conn.execute("SELECT rule_version, revision FROM checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)).fetchone()
+            if ckpt is None:
+                raise KeyError(f"Checkpoint not found: {checkpoint_id}")
+            cur_rev = int(ckpt["revision"])
+            if expected_revision is not None and cur_rev != expected_revision:
+                raise OptimisticLockError(f"Checkpoint {checkpoint_id} expected revision {expected_revision}, actual {cur_rev}")
+            if str(ckpt["rule_version"]) != rule.rule_version:
+                raise ValueError(f"Rule mismatch on isolation: {ckpt['rule_version']} != {rule.rule_version}")
+            cur = self._conn.execute(
+                "UPDATE shard_ledger SET status='isolated', retracted_at=? WHERE checkpoint_id=? AND shard_id=? AND status IN ('active', 'retracted')",
+                (now, checkpoint_id, shard_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"No ledger entry for shard {shard_id} in checkpoint {checkpoint_id}")
+            snapshot = self._recompute_checkpoint_in_tx(checkpoint_id, rule, cur_rev + 1, now)
+            self._conn.execute("COMMIT")
+            return IsolationResult(checkpoint_id, shard_id, cur.rowcount, cur_rev, snapshot.revision, reason, True, snapshot)
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def mark_shard_isolated_if_absent(
+        self, checkpoint_id: str, shard_id: str, rule: NormRuleSpec, reason: str = "chopper_head_fault_majority"
+    ) -> IsolationResult | None:
+        """若机头尚未隔离则写入持久化隔离标记（在尚未存在台账行时建立隔离墓碑）。"""
+        now = _utc_now()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self._is_shard_isolated_in_tx(checkpoint_id, shard_id):
+                self._conn.execute("COMMIT")
+                return None
+            ckpt = self._conn.execute("SELECT rule_version, revision FROM checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)).fetchone()
+            if ckpt is None:
+                raise KeyError(f"Checkpoint not found: {checkpoint_id}")
+            cur_rev = int(ckpt["revision"])
+            if str(ckpt["rule_version"]) != rule.rule_version:
+                raise ValueError(f"Rule mismatch on isolation: {ckpt['rule_version']} != {rule.rule_version}")
+            cur = self._conn.execute(
+                "UPDATE shard_ledger SET status='isolated', retracted_at=? WHERE checkpoint_id=? AND shard_id=? AND status IN ('active', 'retracted')",
+                (now, checkpoint_id, shard_id),
+            )
+            if cur.rowcount == 0:
+                # 没有可隔离的活跃台账行（例如该批证据全部在裁决阶段清零）：写入隔离墓碑，
+                # 保证恢复后该机头后续上报依然被拒。
+                empty = ChopperSumService().empty_stats(rule.rule_version, shard_id)
+                self._conn.execute(
+                    "INSERT INTO shard_ledger (checkpoint_id, shard_id, batch_id, rule_version, status, stats_json, created_at, retracted_at) "
+                    "VALUES (?, ?, ?, ?, 'isolated', ?, ?, ?)",
+                    (checkpoint_id, shard_id, f"ISOLATION-TOMB-{shard_id}", rule.rule_version, json.dumps(empty.to_dict(), sort_keys=True), now, now),
+                )
+            snapshot = self._recompute_checkpoint_in_tx(checkpoint_id, rule, cur_rev + 1, now)
+            self._conn.execute("COMMIT")
+            return IsolationResult(checkpoint_id, shard_id, max(cur.rowcount, 1), cur_rev, snapshot.revision, reason, True, snapshot)
         except Exception:
             self._conn.execute("ROLLBACK")
             raise

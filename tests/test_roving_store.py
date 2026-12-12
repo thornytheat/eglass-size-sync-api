@@ -209,6 +209,79 @@ class TestRovingStore(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].status, "retracted")
 
+    def test_isolate_shard_excludes_head_from_reconciliation_and_coefficients(self) -> None:
+        sh1 = _shard_stats(self.sum_svc, "SH-A1", 1, count=6)
+        sh2 = _shard_stats(self.sum_svc, "SH-B2", 20, count=5)
+        snap_all, _ = self.store.commit_batch_checkpoint(
+            checkpoint_id="CKPT-ISO",
+            batch_id="B-ALL",
+            payload_digest="dall",
+            rule=self.rule,
+            shard_stats_list=[sh1, sh2],
+        )
+        self.assertEqual(snap_all.active_shards, 2)
+
+        iso = self.store.isolate_shard(
+            "CKPT-ISO", "SH-B2", self.rule,
+            expected_revision=snap_all.revision, reason="chopper_head_fault_majority",
+        )
+        self.assertTrue(iso.durable)
+        self.assertEqual(iso.snapshot.active_shards, 1)
+        self.assertEqual(iso.snapshot.valid_samples, 6)
+        entries = self.store.list_shard_entries("CKPT-ISO")
+        b2 = [e for e in entries if e.shard_id == "SH-B2"]
+        self.assertTrue(all(e.status == "isolated" for e in b2))
+        self.assertIn("SH-B2", self.store.list_isolated_shards("CKPT-ISO"))
+
+        # 已确认隔离的机头再次上报（中断恢复后）仍不入账，修订号不变
+        rev_before = iso.snapshot.revision
+        snap_again, receipt = self.store.commit_batch_checkpoint(
+            checkpoint_id="CKPT-ISO",
+            batch_id="B-RESEND",
+            payload_digest="dresend",
+            rule=self.rule,
+            shard_stats_list=[sh2],
+        )
+        self.assertFalse(receipt.was_duplicate)
+        self.assertEqual(snap_again.active_shards, 1)
+        self.assertEqual(snap_again.valid_samples, 6)
+        self.assertEqual(snap_again.revision, rev_before)
+
+    def test_isolation_survives_store_reopen(self) -> None:
+        sh1 = _shard_stats(self.sum_svc, "SH-A1", 1, count=4)
+        sh2 = _shard_stats(self.sum_svc, "SH-B2", 20, count=4)
+        snap, _ = self.store.commit_batch_checkpoint(
+            checkpoint_id="CKPT-DUR", batch_id="B-1", payload_digest="d1",
+            rule=self.rule, shard_stats_list=[sh1, sh2],
+        )
+        self.store.isolate_shard("CKPT-DUR", "SH-B2", self.rule, expected_revision=snap.revision)
+        self.store.close()
+
+        reopened = RovingStoreService(db_path=self.db_path)
+        try:
+            self.assertIn("SH-B2", reopened.list_isolated_shards("CKPT-DUR"))
+            snap2, _ = reopened.commit_batch_checkpoint(
+                checkpoint_id="CKPT-DUR", batch_id="B-2", payload_digest="d2",
+                rule=self.rule, shard_stats_list=[sh2],
+            )
+            self.assertEqual(snap2.active_shards, 1)
+            self.assertEqual(snap2.valid_samples, 4)
+        finally:
+            reopened.close()
+
+    def test_isolated_shard_is_excluded_even_if_previously_retracted(self) -> None:
+        sh1 = _shard_stats(self.sum_svc, "SH-A1", 1, count=4)
+        sh2 = _shard_stats(self.sum_svc, "SH-B2", 20, count=4)
+        snap, _ = self.store.commit_batch_checkpoint(
+            checkpoint_id="CKPT-RI", batch_id="B-1", payload_digest="d1",
+            rule=self.rule, shard_stats_list=[sh1, sh2],
+        )
+        ret = self.store.retract_shard("CKPT-RI", "SH-B2", self.rule, expected_revision=snap.revision)
+        iso = self.store.isolate_shard("CKPT-RI", "SH-B2", self.rule, expected_revision=ret.new_revision)
+        self.assertEqual(iso.isolated_entries, 1)
+        entries = self.store.list_shard_entries("CKPT-RI")
+        self.assertEqual([e.status for e in entries if e.shard_id == "SH-B2"], ["isolated"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,15 +52,22 @@ class OvenFilterService:
             breaches.append("bounds:binder_wt_pct")
         return breaches
 
-    def _detect_equipment_faults(self, vec: NormalizedMatVector) -> list[str]:
+    def _detect_equipment_faults(self, vec: NormalizedMatVector, marine_regime: bool) -> list[str]:
         faults: list[str] = []
-        if vec.missing_flags[2] == 0 and vec.raw_values[2] >= self._policy.clog_pressure_jump_kpa:
-            faults.append("nozzle_clog_spike")
-        if vec.missing_flags[3] == 0 and vec.raw_values[3] >= self._policy.thermocouple_drift_c:
-            faults.append("oven_thermocouple_drift")
+        # 高克重船用毡属于正常长尾工况：高雾化压力/高烘温是其工艺包络的一部分，
+        # 不能按堵头/温漂处理，仅对非船用毡样本执行设备故障阈值裁决。
+        if not marine_regime:
+            if vec.missing_flags[2] == 0 and vec.raw_values[2] >= self._policy.clog_pressure_jump_kpa:
+                faults.append("nozzle_clog_spike")
+            if vec.missing_flags[3] == 0 and vec.raw_values[3] >= self._policy.thermocouple_drift_c:
+                faults.append("oven_thermocouple_drift")
         if any("extreme" in tag for tag in vec.scale_tags):
             faults.append("extreme_telemetry_scale")
         return faults
+
+    def _is_evidence_insufficient(self, vec: NormalizedMatVector) -> bool:
+        # 多路缺测（缺测通道数超过策略允许上限）的卷证据未齐，不能进入校准入账
+        return sum(vec.missing_flags) > self._policy.multi_missing_channel_limit
 
     def evaluate_vector(self, vec: NormalizedMatVector) -> FilteredMatVector:
         if not vec.is_valid or vec.effective_weight <= 0.0:
@@ -68,12 +75,14 @@ class OvenFilterService:
         breaches = self._check_physical_bounds(vec)
         if breaches:
             return FilteredMatVector(vec, 0.0, "isolated_bounds_breach", tuple(breaches))
-        faults = self._detect_equipment_faults(vec)
+        if self._is_evidence_insufficient(vec):
+            return FilteredMatVector(vec, 0.0, "isolated_insufficient_evidence", ("evidence_incomplete_multi_missing",))
+        marine_regime = self.is_marine_heavy_regime(vec)
+        faults = self._detect_equipment_faults(vec, marine_regime)
         if faults:
             return FilteredMatVector(vec, round(vec.effective_weight * self._policy.downweight_factor, 9), "downweighted_anomaly", tuple(faults))
 
         max_abs_z = max(abs(z) for z in vec.features)
-        marine_regime = self.is_marine_heavy_regime(vec)
         if max_abs_z > self._policy.outlier_z_threshold:
             if marine_regime:
                 w = round(vec.effective_weight * max(self._policy.marine_min_weight_preserve, 0.95), 9)
@@ -89,7 +98,10 @@ class OvenFilterService:
         shard_flag_ratio: float = 0.5,
     ) -> tuple[list[FilteredMatVector], OvenFilterReport]:
         filtered: list[FilteredMatVector] = []
-        counts = {"accepted": 0, "marine_longtail_preserved": 0, "downweighted_anomaly": 0, "isolated_bounds_breach": 0, "masked": 0}
+        counts = {
+            "accepted": 0, "marine_longtail_preserved": 0, "downweighted_anomaly": 0,
+            "isolated_bounds_breach": 0, "masked": 0, "isolated_insufficient_evidence": 0,
+        }
         shard_totals: dict[str, int] = {}
         shard_faults: dict[str, int] = {}
 
@@ -100,7 +112,7 @@ class OvenFilterService:
             if item.status != "masked":
                 sid = vec.shard_id
                 shard_totals[sid] = shard_totals.get(sid, 0) + 1
-                if item.status in ("downweighted_anomaly", "isolated_bounds_breach"):
+                if item.status in ("downweighted_anomaly", "isolated_bounds_breach", "isolated_insufficient_evidence"):
                     shard_faults[sid] = shard_faults.get(sid, 0) + 1
 
         flagged = tuple(sorted(sid for sid, tot in shard_totals.items() if tot > 0 and (shard_faults.get(sid, 0) / tot) >= shard_flag_ratio))
@@ -112,5 +124,7 @@ class OvenFilterService:
             counts["isolated_bounds_breach"],
             counts["masked"],
             flagged,
+            insufficient_evidence_count=counts["isolated_insufficient_evidence"],
+            auto_isolated_shards=flagged,
         )
         return filtered, report

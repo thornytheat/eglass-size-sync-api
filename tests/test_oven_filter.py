@@ -81,6 +81,71 @@ class TestOvenFilter(unittest.TestCase):
         self.assertGreaterEqual(res.adjudicated_weight, 0.92)
         self.assertTrue(res.is_included)
 
+    def test_marine_heavy_mat_with_clog_like_pressure_is_not_treated_as_clog(self) -> None:
+        # 工况正常的船用重毡：雾化压力越过堵头阈值仍属于工艺包络，不得误判为堵头
+        marine_high_pressure = _make_vec(
+            features=(4.8, -4.5, 11.9, 0.5),
+            raw_values=(10.5, 9.6, 545.0, 193.0),
+            target_binder=9.4,
+            basis_gsm=720.0,
+            grade_code="high_gsm_marine",
+        )
+        res = self.svc.evaluate_vector(marine_high_pressure)
+        self.assertEqual(res.status, "marine_longtail_preserved")
+        self.assertNotIn("nozzle_clog_spike", res.anomaly_flags)
+        self.assertGreaterEqual(res.adjudicated_weight, 0.92)
+
+        # 同样压力落在普通毡上仍须按堵头降权
+        normal_high_pressure = _make_vec(
+            features=(0.1, 0.0, 11.9, 0.0),
+            raw_values=(6.5, 24.0, 545.0, 188.0),
+            target_binder=4.3,
+            basis_gsm=300.0,
+            grade_code="standard_csm",
+        )
+        res_normal = self.svc.evaluate_vector(normal_high_pressure)
+        self.assertEqual(res_normal.status, "downweighted_anomaly")
+        self.assertIn("nozzle_clog_spike", res_normal.anomaly_flags)
+
+    def test_multi_missing_channel_roll_is_evidence_incomplete_and_excluded(self) -> None:
+        multi_missing = _make_vec(
+            canonical_key="K-MM",
+            shard_id="SH-MM",
+            features=(0.0, 0.0, 0.3, 0.0),
+            raw_values=(-999.0, -999.0, 267.0, 188.0),
+        )
+        object.__setattr__(multi_missing, "missing_flags", (1, 1, 0, 0))
+        res = self.svc.evaluate_vector(multi_missing)
+        self.assertEqual(res.status, "isolated_insufficient_evidence")
+        self.assertFalse(res.is_included)
+        self.assertEqual(res.adjudicated_weight, 0.0)
+        self.assertIn("evidence_incomplete_multi_missing", res.anomaly_flags)
+
+        # 仅单路缺测的卷证据仍可采纳，由系统裁定保留
+        single_missing = _make_vec(
+            canonical_key="K-SM",
+            shard_id="SH-SM",
+            features=(0.0, -0.2, 0.3, 0.0),
+            raw_values=(-999.0, 23.4, 267.0, 188.0),
+        )
+        object.__setattr__(single_missing, "missing_flags", (1, 0, 0, 0))
+        res_single = self.svc.evaluate_vector(single_missing)
+        self.assertTrue(res_single.is_included)
+        self.assertEqual(res_single.status, "accepted")
+
+    def test_filter_batch_reports_insufficient_evidence_and_auto_isolation(self) -> None:
+        good = _make_vec(canonical_key="K1", shard_id="SH-OK")
+        bad1 = _make_vec(canonical_key="K2", shard_id="SH-BAD", raw_values=(6.4, 24.0, 535.0, 188.0))
+        bad2 = _make_vec(canonical_key="K3", shard_id="SH-BAD", raw_values=(6.4, 24.0, 550.0, 188.0))
+        mm = _make_vec(canonical_key="K4", shard_id="SH-EV", raw_values=(-999.0, -999.0, 267.0, 188.0))
+        object.__setattr__(mm, "missing_flags", (1, 1, 0, 0))
+
+        filtered, report = self.svc.filter_batch([good, bad1, bad2, mm])
+        self.assertEqual(report.insufficient_evidence_count, 1)
+        self.assertIn("SH-BAD", report.flagged_shards)
+        # 全量缺测证据的分片同样触发过半故障隔离裁定
+        self.assertIn("SH-EV", report.auto_isolated_shards)
+
     def test_downweights_non_marine_statistical_outlier(self) -> None:
         outlier = _make_vec(
             features=(5.2, 0.1, 0.2, 0.0),
